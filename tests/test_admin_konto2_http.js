@@ -136,7 +136,7 @@ async function starteServer() {
   async function j(pfad, opt) {
     const r = await fetch(basis + pfad, opt);
     const t = await r.text();
-    try { return { status: r.status, body: JSON.parse(t) }; }
+    try { return { status: r.status, body: JSON.parse(t), cookie: r.headers.get('set-cookie') }; }
     catch (e) { return { status: r.status, body: t.slice(0, 300) }; }
   }
   async function anmelden(name, pw) {
@@ -270,11 +270,26 @@ const schildWeg = () => aendereDb(d => { for (const id of Object.keys(d.private 
   const b4 = await blatt('anna');
   check('4e2: das Blatt zeigt die laufende Loeschung mit Grund', !!b4.loeschung && b4.loeschung.grund === 'Loeschbitte des Spielers' && b4.loeschung.ab > 0, { loeschung: b4.loeschung });
   const l4f = await admin('/admin/konto/loeschen-abbrechen', { targetUsername: 'anna' });
+  // Zweiter Verwaltungsvorgang für die Protokollprüfung. Die Selbstlöschung ist kein Admin-Eingriff.
+  await admin('/admin/konto/loeschen', { targetUsername: 'anna', grund: 'Loeschbitte des Spielers' });
+  await admin('/admin/konto/loeschen-abbrechen', { targetUsername: 'anna' });
   const anm4b = await s.anmelden('anna');
   check('4f: Abbrechen macht das Konto wieder benutzbar', l4f.status === 200 && l4f.body.lief === true && anm4b.status === 200 && !!anm4b.token,
     { abbruch: l4f.body, anmeldung: anm4b.status });
+  const selbst = (daten = {}, token = anm4b.token) => s.j('/konto/selbst-loeschen', {
+    method: 'POST', headers: kopf(token), body: JSON.stringify({ username: 'anna', password: 'test1234', bestaetigt: true, ...daten })
+  });
+  check('4f1: ohne Anmeldung kein Löschen', (await selbst({}, 'ungültig')).status === 401);
+  check('4f2: falsches Passwort', (await selbst({password: 'falsch'})).status === 403);
+  check('4f3: kein bestätigter Auftrag', (await selbst({bestaetigt: 'true'})).status === 400);
+  check('4f4: Kontowechsel verhindert die Löschung', (await selbst({username: 'ben'})).status === 400);
+  check('4f5: auch selbst kein Betreiberkonto löschen', (await selbst({username:'GameGeeeeek'}, tok.GameGeeeeek)).status === 400);
+  const selbstAntwort = await selbst({targetUsername:'ben'});
+  check('4f6: nur eigenes Konto, sieben Tage und Cookie entfernt',
+    selbstAntwort.status === 200 && selbstAntwort.body.username === 'anna' && selbstAntwort.body.fristTage === 7 &&
+    /Max-Age=0|Expires=.*1970/i.test(selbstAntwort.cookie) && !liesDb().users.ben.loeschungAb, { status: selbstAntwort.status });
+  check('4f7: Token sofort wertlos, keine neue Anmeldung', (await selbst()).status === 401 && (await s.anmelden('anna')).status === 403);
   // Der Aufraeumlauf: Frist in die Vergangenheit legen, Server neu starten (setImmediate laeuft beim Start).
-  await admin('/admin/konto/loeschen', { targetUsername: 'anna', grund: 'Loeschbitte des Spielers' });
   await aendereDb(d => { d.users.anna.loeschungAb = Date.now() - 60000; });
   await warte(600);
   const nach = liesDb();

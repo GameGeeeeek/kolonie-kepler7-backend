@@ -746,7 +746,8 @@ function sperrText(user) {
    "beim naechsten Kontakt" hier NICHT: Ein geloeschtes Konto meldet sich per Definition nie wieder
    an, und eine Loeschung, die auf den naechsten Besuch des Geloeschten wartet, findet nie statt. */
 const LOESCH_FRIST_MS = 7 * 24 * 60 * 60 * 1000;
-function loeschungOffen(user, jetzt) { return !!(user && user.loeschungAb && (jetzt || Date.now()) < user.loeschungAb); }
+// Bis der stündliche Lauf das Konto entfernt, bleibt auch eine abgelaufene Vormerkung gesperrt.
+function loeschungOffen(user) { return !!user?.loeschungAb; }
 function loeschungText(user) {
   return 'Dieses Konto wird am ' + zeitText(user.loeschungAb) + ' Uhr endgueltig geloescht'
     + (user.loeschungGrund ? ' - Grund: ' + user.loeschungGrund : '')
@@ -875,6 +876,7 @@ function authMiddleware(req, res, next) {
     // gültig, wird sonst nie serverseitig invalidiert - siehe Kommentar bei /api/login) würde eine
     // Sperrung sonst erst beim nächsten Login-Versuch wirksam werden lassen, nicht sofort.
     const user = findUserById(payload.userId);
+    if (!user || loeschungOffen(user)) return res.status(401).json({ error: 'Sitzung abgelaufen oder ungültig.' });
     // sperreAktiv hebt eine abgelaufene Frist hier gleich auf (02.09.2026); der Text nennt Grund
     // und Frist, damit die Sperre nicht mehr jedes Mal ein Support-Gespraech ausloest.
     if (user && sperreAktiv(user)) return res.status(403).json({ error: sperrText(user), gesperrt: true });
@@ -18776,7 +18778,7 @@ async function pruefeLoeschungen() {
       if (!u || !u.loeschungAb || jetzt < u.loeschungAb) continue;
       if (key === 'gamegeeeeek') continue;                      // das Betreiberkonto nie
       const z = kontoEndgueltigLoeschen(key);
-      if (z) { geloescht++; console.log('[loeschung] ' + key + ' entfernt: ' + JSON.stringify(z)); }
+      if (z) { geloescht++; console.log('[loeschung] Konto entfernt: ' + JSON.stringify(z)); }
     }
     if (geloescht) await saveDb();
   } catch (e) { taktFehlerVermerken('pruefeLoeschungen', e); }
@@ -18786,17 +18788,12 @@ setInterval(takt('pruefeLoeschungen', pruefeLoeschungen), 60 * 60 * 1000);
 // nicht (temporale Todeszone) - node --check findet das nicht.
 setImmediate(takt('pruefeLoeschungen-start', () => pruefeLoeschungen()));
 
-app.post('/api/admin/konto/loeschen', authMiddleware, async (req, res) => {
-  if (!isAdmin(req)) return res.status(403).json({ error: 'Kein Admin-Zugriff.' });
-  const ziel = kontoNachName(req, 'targetUsername');
-  if (!ziel) return res.status(404).json({ error: 'Kein Spieler mit diesem Namen gefunden.' });
-  const grund = String((req.body && req.body.grund) || '').trim().slice(0, 200);
-  if (grund.length < 3) return res.status(400).json({ error: 'Bitte kurz begruenden, warum das Konto geloescht wird.' });
+async function loeschungVormerken(req, res, ziel, grund, eigeneSitzung) {
   const devUser = db.users['gamegeeeeek'];
   if (devUser && ziel.userId === devUser.userId) return res.status(400).json({ error: 'Das Betreiberkonto wird nicht geloescht - isAdmin() haengt an seinem Namen.' });
   if (ziel.loeschungAb) return res.status(409).json({ error: 'Fuer dieses Konto laeuft bereits eine Loeschfrist.', ab: ziel.loeschungAb });
-  ziel.loeschungAb = Date.now() + LOESCH_FRIST_MS;
   ziel.loeschungSeit = Date.now();
+  ziel.loeschungAb = ziel.loeschungSeit + LOESCH_FRIST_MS;
   ziel.loeschungGrund = grund;
   // Sofort aussperren: Ein Konto, das in sieben Tagen verschwindet, soll bis dahin nicht
   // weiterspielen - sonst gehen Handel, Angriffe und Allianzzusagen ins Leere.
@@ -18804,7 +18801,34 @@ app.post('/api/admin/konto/loeschen', authMiddleware, async (req, res) => {
   delete ziel.activeSessionId;
   delete ziel.activeSessionAt;
   await saveDb();
+  if (eigeneSitzung) loescheSitzungsCookie(req, res);
   res.json({ ok: true, username: ziel.username, ab: ziel.loeschungAb, fristTage: Math.round(LOESCH_FRIST_MS / 86400000) });
+}
+
+app.post('/api/konto/selbst-loeschen', authMiddleware, authRateLimit, async (req, res) => {
+  // Der angezeigte Name schützt bei einem Kontowechsel. Das Ziel bestimmt allein die Sitzung.
+  const user = findUserById(req.userId);
+  const { username, password, bestaetigt } = req.body || {};
+  if (!user || username !== user.username || bestaetigt !== true || typeof password !== 'string' || !password) {
+    return res.status(400).json({ error: 'Bitte Kontonamen prüfen, Passwort eingeben und Löschung bestätigen.' });
+  }
+  const { passwordHash, activeSessionId, tokenVersion } = user;
+  if (!await bcrypt.compare(password, passwordHash)) return res.status(403).json({ error: 'Passwort stimmt nicht.' });
+  // Während der Passwortprüfung kann eine andere Anmeldung, eine Umbenennung oder ein Reset stattfinden.
+  if (findUserById(req.userId) !== user || user.username !== username || user.passwordHash !== passwordHash ||
+      user.activeSessionId !== activeSessionId || user.tokenVersion !== tokenVersion || sperreAktiv(user)) {
+    return res.status(401).json({ error: 'Sitzung abgelaufen oder ungültig.' });
+  }
+  return loeschungVormerken(req, res, user, 'Auf eigenen Wunsch', true);
+});
+
+app.post('/api/admin/konto/loeschen', authMiddleware, async (req, res) => {
+  if (!isAdmin(req)) return res.status(403).json({ error: 'Kein Admin-Zugriff.' });
+  const ziel = kontoNachName(req, 'targetUsername');
+  if (!ziel) return res.status(404).json({ error: 'Kein Spieler mit diesem Namen gefunden.' });
+  const grund = String((req.body && req.body.grund) || '').trim().slice(0, 200);
+  if (grund.length < 3) return res.status(400).json({ error: 'Bitte kurz begruenden, warum das Konto geloescht wird.' });
+  return loeschungVormerken(req, res, ziel, grund, false);
 });
 app.post('/api/admin/konto/loeschen-abbrechen', authMiddleware, async (req, res) => {
   if (!isAdmin(req)) return res.status(403).json({ error: 'Kein Admin-Zugriff.' });
